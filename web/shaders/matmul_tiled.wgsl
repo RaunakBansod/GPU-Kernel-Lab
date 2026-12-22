@@ -18,8 +18,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>,
     for (var t: u32 = 0u; t < tiles; t = t + 1u) {
         let aCol = t * TILE + lid.x;
         let bRow = t * TILE + lid.y;
-        As[lid.y][lid.x] = select(0.0, A[row * u.K + aCol], row < u.M && aCol < u.K);
-        Bs[lid.y][lid.x] = select(0.0, B[bRow * u.N + col], bRow < u.K && col < u.N);
+        if (row < u.M && aCol < u.K) { As[lid.y][lid.x] = A[row * u.K + aCol]; } else { As[lid.y][lid.x] = 0.0; }
+        if (bRow < u.K && col < u.N) { Bs[lid.y][lid.x] = B[bRow * u.N + col]; } else { Bs[lid.y][lid.x] = 0.0; }
         workgroupBarrier();
         for (var k: u32 = 0u; k < TILE; k = k + 1u) {
             acc = fma(As[lid.y][k], Bs[k][lid.x], acc);

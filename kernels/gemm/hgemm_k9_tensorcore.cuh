@@ -4,39 +4,71 @@
 
 namespace kernels::gemm {
 
-// k9: FP16 Tensor Core GEMM (FP32 accumulate) via WMMA 16x16x16 with 64x64 CTA tile
-__global__ void hgemm_k9_tensorcore_wmma(int M, int N, int K,
-                                         const half* __restrict__ A,
-                                         const half* __restrict__ B,
-                                         float* __restrict__ C) {
+// k9: Shared-memory tiled FP16 Tensor Core GEMM (FP32 accumulate) via WMMA 16x16x16
+// CTA tile: 64x64 output using 8 warps (256 threads), each warp owns a 16x32 sub-tile (2 WMMA tiles along N)
+__global__ void __launch_bounds__(256, 2)
+hgemm_k9_tensorcore_wmma(int M, int N, int K,
+                         const half* __restrict__ A,
+                         const half* __restrict__ B,
+                         float* __restrict__ C) {
     using namespace nvcuda;
-    constexpr int WMMA_M = 16;
-    constexpr int WMMA_N = 16;
-    constexpr int WMMA_K = 16;
+    constexpr int BM = 64, BN = 64, BK = 16;
+    constexpr int PAD = 8; // 16-byte alignment + avoids shared-memory bank conflicts
+    __shared__ half As[BM][BK + PAD];
+    __shared__ half Bs[BK][BN + PAD];
+    __shared__ float Cs[BM][BN + 4]; // Staging for safe non-multiple-of-16 boundary epilogue
 
-    // 4x2 warps per block = 8 warps = 256 threads -> covers 64x32 output tile
-    int warp_id = threadIdx.x >> 5;
-    int warp_m = warp_id / 2;
-    int warp_n = warp_id % 2;
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int warp_m = warp_id / 2; // 0..3 -> 4 * 16 = 64
+    const int warp_n = warp_id % 2; // 0..1 -> 2 * 32 = 64
 
-    int tile_row = blockIdx.y * 64 + warp_m * WMMA_M;
-    int tile_col = blockIdx.x * 32 + warp_n * WMMA_N;
-    if (tile_row >= M || tile_col >= N) return;
+    const int c_row = blockIdx.y * BM;
+    const int c_col = blockIdx.x * BN;
 
-    wmma::fragment<wmma::matrix_a, WMMA_M, WMMA_N, WMMA_K, half, wmma::row_major> a_frag;
-    wmma::fragment<wmma::matrix_b, WMMA_M, WMMA_N, WMMA_K, half, wmma::row_major> b_frag;
-    wmma::fragment<wmma::accumulator, WMMA_M, WMMA_N, WMMA_K, float> c_frag;
-    wmma::fill_fragment(c_frag, 0.0f);
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> a_frag;
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> b_frag[2];
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> c_frag[2];
+    wmma::fill_fragment(c_frag[0], 0.0f);
+    wmma::fill_fragment(c_frag[1], 0.0f);
 
-    for (int k = 0; k < K; k += WMMA_K) {
-        if (k + WMMA_K <= K && tile_row + WMMA_M <= M && tile_col + WMMA_N <= N) {
-            wmma::load_matrix_sync(a_frag, A + tile_row * K + k, K);
-            wmma::load_matrix_sync(b_frag, B + k * N + tile_col, N);
-            wmma::mma_sync(c_frag, a_frag, b_frag, c_frag);
+    const half zero_h = __float2half(0.0f);
+
+    for (int bk = 0; bk < K; bk += BK) {
+        // Cooperatively load BM x BK of A into shared memory (zero-padded for edge shapes)
+        for (int idx = tid; idx < BM * BK; idx += 256) {
+            int r = idx / BK, c = idx % BK;
+            As[r][c] = (c_row + r < M && bk + c < K) ? A[(c_row + r) * K + bk + c] : zero_h;
         }
+        // Cooperatively load BK x BN of B into shared memory
+        for (int idx = tid; idx < BK * BN; idx += 256) {
+            int r = idx / BN, c = idx % BN;
+            Bs[r][c] = (bk + r < K && c_col + c < N) ? B[(bk + r) * N + c_col + c] : zero_h;
+        }
+        __syncthreads();
+
+        wmma::load_matrix_sync(a_frag, &As[warp_m * 16][0], BK + PAD);
+        wmma::load_matrix_sync(b_frag[0], &Bs[0][warp_n * 32 + 0], BN + PAD);
+        wmma::load_matrix_sync(b_frag[1], &Bs[0][warp_n * 32 + 16], BN + PAD);
+        wmma::mma_sync(c_frag[0], a_frag, b_frag[0], c_frag[0]);
+        wmma::mma_sync(c_frag[1], a_frag, b_frag[1], c_frag[1]);
+        __syncthreads();
     }
-    if (tile_row + WMMA_M <= M && tile_col + WMMA_N <= N) {
-        wmma::store_matrix_sync(C + tile_row * N + tile_col, c_frag, N, wmma::mem_row_major);
+
+    // Fast direct store if full 64x64 tile is in bounds; otherwise stage through Cs
+    if (c_row + BM <= M && c_col + BN <= N) {
+        wmma::store_matrix_sync(C + (c_row + warp_m * 16) * N + c_col + warp_n * 32 + 0,
+                                c_frag[0], N, wmma::mem_row_major);
+        wmma::store_matrix_sync(C + (c_row + warp_m * 16) * N + c_col + warp_n * 32 + 16,
+                                c_frag[1], N, wmma::mem_row_major);
+    } else {
+        wmma::store_matrix_sync(&Cs[warp_m * 16][warp_n * 32 + 0], c_frag[0], BN + 4, wmma::mem_row_major);
+        wmma::store_matrix_sync(&Cs[warp_m * 16][warp_n * 32 + 16], c_frag[1], BN + 4, wmma::mem_row_major);
+        __syncthreads();
+        for (int idx = tid; idx < BM * BN; idx += 256) {
+            int r = idx / BN, c = idx % BN;
+            if (c_row + r < M && c_col + c < N) C[(c_row + r) * N + c_col + c] = Cs[r][c];
+        }
     }
 }
 

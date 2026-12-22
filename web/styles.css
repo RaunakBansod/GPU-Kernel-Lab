@@ -100,3 +100,5 @@ th { color: var(--muted); font-weight: 600; font-size: 0.76rem; text-transform: 
 .pill.latency { background: rgba(251,113,133,0.15); color: var(--rose); }
 #roofline-svg { width: 100%; height: 320px; display: block; }
 .muted { color: var(--muted); font-size: 0.82rem; }
+
+.pill.target { background: rgba(148,163,184,0.15); color: #94a3b8; }

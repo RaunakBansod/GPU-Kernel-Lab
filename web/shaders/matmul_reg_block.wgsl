@@ -10,8 +10,8 @@ const BK: u32 = 16u;
 const TM: u32 = 4u;
 const TN: u32 = 4u;
 
-var<workgroup> As: array<f32, 1024>; // 64 x 16
-var<workgroup> Bs: array<f32, 1024>; // 16 x 64
+var<workgroup> As: array<f32, 1024>;
+var<workgroup> Bs: array<f32, 1024>;
 
 @compute @workgroup_size(16, 16)
 fn main(@builtin(workgroup_id) wid: vec3<u32>,
@@ -28,12 +28,12 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>,
         for (var i = tid; i < BM * BK; i = i + 256u) {
             let r = i / BK;
             let c = i % BK;
-            As[i] = select(0.0, A[(cRow + r) * u.K + (bk + c)], cRow + r < u.M && bk + c < u.K);
+            if (cRow + r < u.M && bk + c < u.K) { As[i] = A[(cRow + r) * u.K + (bk + c)]; } else { As[i] = 0.0; }
         }
         for (var i = tid; i < BK * BN; i = i + 256u) {
             let r = i / BN;
             let c = i % BN;
-            Bs[i] = select(0.0, B[(bk + r) * u.N + (cCol + c)], bk + r < u.K && cCol + c < u.N);
+            if (bk + r < u.K && cCol + c < u.N) { Bs[i] = B[(bk + r) * u.N + (cCol + c)]; } else { Bs[i] = 0.0; }
         }
         workgroupBarrier();
 

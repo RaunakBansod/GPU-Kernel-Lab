@@ -54,16 +54,15 @@ function renderRoofline(manifest, family) {
     out += `<text x="${pad.l - 8}" y="${y + 3}" fill="#8fa1be" font-size="10" text-anchor="end">${gy >= 1000 ? (gy/1000) + "T" : gy}</text>`;
   }
 
-  // FP32 roofline
   out += `<polyline fill="none" stroke="#38bdf8" stroke-width="2" points="${sx(minX)},${sy(minX*peakDram)} ${sx(ridge32)},${sy(peakFp32)} ${sx(maxX)},${sy(peakFp32)}" />`;
-  // FP16 TC ceiling
   out += `<polyline fill="none" stroke="#34d399" stroke-dasharray="5,4" stroke-width="1.8" points="${sx(ridge32)},${sy(peakFp32)} ${sx(ridge16)},${sy(peakFp16)} ${sx(maxX)},${sy(peakFp16)}" />`;
 
   for (const r of rows) {
     const cx = sx(r.performance.arithmetic_intensity);
     const cy = sy(r.performance.gflops);
     const color = r.dtype === "fp16" ? "#34d399" : r.family === "sgemm" ? "#38bdf8" : "#fbbf24";
-    out += `<circle cx="${cx}" cy="${cy}" r="5.5" fill="${color}" stroke="#0b0f17" stroke-width="1.5"><title>${r.family}/${r.version}: ${r.performance.gflops} GFLOP/s @ AI=${r.performance.arithmetic_intensity}</title></circle>`;
+    const opacity = r.provenance === "target" ? "0.65" : "1.0";
+    out += `<circle cx="${cx}" cy="${cy}" r="5.5" fill="${color}" fill-opacity="${opacity}" stroke="#0b0f17" stroke-width="1.5"><title>${r.family}/${r.version} (${r.provenance || "measured"}): ${r.performance.gflops} GFLOP/s @ AI=${r.performance.arithmetic_intensity}</title></circle>`;
     out += `<text x="${cx + 7}" y="${cy + 3}" fill="#cbd5e1" font-size="9.5">${r.version.split("_")[0]}</text>`;
   }
   svg.innerHTML = out;
@@ -74,9 +73,12 @@ function renderTable(manifest, family) {
   const rows = manifest.benchmarks.filter(r => family === "all" || r.family === family);
   tbody.innerHTML = rows.map(r => {
     const b = r.roofline ? r.roofline.bottleneck : "compute-bound";
+    const prov = r.provenance || "measured";
+    const provClass = prov === "measured" ? "pass" : "target";
     return `<tr>
       <td>${r.family}</td>
       <td>${r.version}</td>
+      <td><span class="pill ${provClass}">${prov}</span></td>
       <td>${r.shape}</td>
       <td>${r.timing.median_ms.toFixed(2)}</td>
       <td>${r.performance.gflops.toLocaleString()}</td>
@@ -99,7 +101,6 @@ function renderAll(manifest) {
   renderTable(manifest, filter);
 }
 
-// Live WebGPU Runner
 async function initWebGPUStatus() {
   const badge = document.getElementById("webgpu-badge");
   if (!navigator.gpu) {
@@ -113,17 +114,54 @@ async function initWebGPUStatus() {
     document.getElementById("run-webgpu-btn").disabled = true;
     return;
   }
-  const ts = adapter.features.has("timestamp-query") ? "Timestamps" : "Wall-Clock";
+  const ts = adapter.features.has("timestamp-query") ? "GPU Timestamps" : "Wall-Clock";
   badge.textContent = `WebGPU Ready (${ts})`;
 }
 
-async function runWgslMatmul(device, shaderUrl, N, workgroupDiv) {
+async function timedDispatch(device, hasTs, pipeline, bg, gx, gy = 1) {
+  let querySet = null, resolveBuf = null, readTsBuf = null;
+  try {
+    const enc = device.createCommandEncoder();
+    let passDesc = {};
+    if (hasTs) {
+      querySet = device.createQuerySet({ type: "timestamp", count: 2 });
+      resolveBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
+      readTsBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+      passDesc = { timestampWrites: { querySet, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1 } };
+    }
+    const t0 = performance.now();
+    const pass = enc.beginComputePass(passDesc);
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, bg);
+    pass.dispatchWorkgroups(gx, gy);
+    pass.end();
+    if (hasTs) {
+      enc.resolveQuerySet(querySet, 0, 2, resolveBuf, 0);
+      enc.copyBufferToBuffer(resolveBuf, 0, readTsBuf, 0, 16);
+    }
+    device.queue.submit([enc.finish()]);
+    await device.queue.onSubmittedWorkDone();
+    const wallMs = performance.now() - t0;
+
+    if (hasTs) {
+      await readTsBuf.mapAsync(GPUMapMode.READ);
+      const ts = new BigInt64Array(readTsBuf.getMappedRange().slice(0));
+      readTsBuf.unmap();
+      const gpuMs = Number(ts[1] - ts[0]) / 1e6;
+      if (gpuMs > 0) return gpuMs;
+    }
+    return wallMs;
+  } finally {
+    if (querySet) querySet.destroy();
+    if (resolveBuf) resolveBuf.destroy();
+    if (readTsBuf) readTsBuf.destroy();
+  }
+}
+
+async function runWgslMatmul(device, hasTs, shaderUrl, N, workgroupDiv) {
   const code = await (await fetch(shaderUrl)).text();
   const module = device.createShaderModule({ code });
-  const pipeline = device.createComputePipeline({
-    layout: "auto",
-    compute: { module, entryPoint: "main" },
-  });
+  const pipeline = device.createComputePipeline({ layout: "auto", compute: { module, entryPoint: "main" } });
 
   const count = N * N;
   const A = new Float32Array(count);
@@ -143,85 +181,126 @@ async function runWgslMatmul(device, shaderUrl, N, workgroupDiv) {
   const cBuf = device.createBuffer({ size: count * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
   const readBuf = device.createBuffer({ size: count * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
 
-  const bg = device.createBindGroup({
-    layout: pipeline.getBindGroupLayout(0),
-    entries: [
-      { binding: 0, resource: { buffer: uBuf } },
-      { binding: 1, resource: { buffer: aBuf } },
-      { binding: 2, resource: { buffer: bBuf } },
-      { binding: 3, resource: { buffer: cBuf } },
-    ],
-  });
+  try {
+    const bg = device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: uBuf } },
+        { binding: 1, resource: { buffer: aBuf } },
+        { binding: 2, resource: { buffer: bBuf } },
+        { binding: 3, resource: { buffer: cBuf } },
+      ],
+    });
+    const gx = Math.ceil(N / workgroupDiv);
+    await timedDispatch(device, hasTs, pipeline, bg, gx, gx); // warmup
+    const times = [];
+    for (let r = 0; r < 5; r++) times.push(await timedDispatch(device, hasTs, pipeline, bg, gx, gx));
+    times.sort((a, b) => a - b);
 
-  const dispatch = async () => {
     const enc = device.createCommandEncoder();
-    const pass = enc.beginComputePass();
-    pass.setPipeline(pipeline);
-    pass.setBindGroup(0, bg);
-    pass.dispatchWorkgroups(Math.ceil(N / workgroupDiv), Math.ceil(N / workgroupDiv));
-    pass.end();
+    enc.copyBufferToBuffer(cBuf, 0, readBuf, 0, count * 4);
     device.queue.submit([enc.finish()]);
-    await device.queue.onSubmittedWorkDone();
-  };
+    await readBuf.mapAsync(GPUMapMode.READ);
+    const out = new Float32Array(readBuf.getMappedRange().slice(0));
+    readBuf.unmap();
 
-  await dispatch(); // warmup
-  const times = [];
-  for (let r = 0; r < 5; r++) {
-    const t0 = performance.now();
-    await dispatch();
-    times.push(performance.now() - t0);
+    let maxErr = 0;
+    for (let col = 0; col < Math.min(N, 16); col++) {
+      let ref = 0;
+      for (let k = 0; k < N; k++) ref += A[k] * B[k * N + col];
+      maxErr = Math.max(maxErr, Math.abs(out[col] - ref));
+    }
+    const medianMs = times[2];
+    const gflops = (2 * N * N * N) / (medianMs * 1e6);
+    return { medianMs, metric: `${gflops.toFixed(1)} GFLOP/s`, raw: gflops, passed: maxErr < 1e-3 };
+  } finally {
+    uBuf.destroy(); aBuf.destroy(); bBuf.destroy(); cBuf.destroy(); readBuf.destroy();
   }
-  times.sort((a, b) => a - b);
+}
 
-  // Spot-check first row against FP64 CPU dot product
-  const enc = device.createCommandEncoder();
-  enc.copyBufferToBuffer(cBuf, 0, readBuf, 0, count * 4);
-  device.queue.submit([enc.finish()]);
-  await readBuf.mapAsync(GPUMapMode.READ);
-  const out = new Float32Array(readBuf.getMappedRange().slice(0));
-  readBuf.unmap();
+async function runWgslSoftmax(device, hasTs, N) {
+  const code = await (await fetch("./shaders/online_softmax.wgsl")).text();
+  const module = device.createShaderModule({ code });
+  const pipeline = device.createComputePipeline({ layout: "auto", compute: { module, entryPoint: "main" } });
 
-  let maxErr = 0;
-  for (let col = 0; col < Math.min(N, 16); col++) {
-    let ref = 0;
-    for (let k = 0; k < N; k++) ref += A[k] * B[k * N + col];
-    maxErr = Math.max(maxErr, Math.abs(out[col] - ref));
+  const rows = N, cols = N, count = rows * cols;
+  const X = new Float32Array(count);
+  for (let i = 0; i < count; i++) X[i] = ((i % 19) - 9) * 0.25;
+
+  const uBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  device.queue.writeBuffer(uBuf, 0, new Uint32Array([rows, cols, 0, 0]));
+  const xBuf = device.createBuffer({ size: X.byteLength, usage: GPUBufferUsage.STORAGE, mappedAtCreation: true });
+  new Float32Array(xBuf.getMappedRange()).set(X);
+  xBuf.unmap();
+  const yBuf = device.createBuffer({ size: count * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+  const readBuf = device.createBuffer({ size: cols * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+
+  try {
+    const bg = device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: uBuf } },
+        { binding: 1, resource: { buffer: xBuf } },
+        { binding: 2, resource: { buffer: yBuf } },
+      ],
+    });
+    await timedDispatch(device, hasTs, pipeline, bg, rows, 1);
+    const times = [];
+    for (let r = 0; r < 5; r++) times.push(await timedDispatch(device, hasTs, pipeline, bg, rows, 1));
+    times.sort((a, b) => a - b);
+
+    const enc = device.createCommandEncoder();
+    enc.copyBufferToBuffer(yBuf, 0, readBuf, 0, cols * 4);
+    device.queue.submit([enc.finish()]);
+    await readBuf.mapAsync(GPUMapMode.READ);
+    const row0 = new Float32Array(readBuf.getMappedRange().slice(0));
+    readBuf.unmap();
+
+    let sum = 0;
+    for (let c = 0; c < cols; c++) sum += row0[c];
+    const medianMs = times[2];
+    const gbs = (2 * count * 4) / (medianMs * 1e6);
+    return { medianMs, metric: `${gbs.toFixed(1)} GB/s`, raw: null, passed: Math.abs(sum - 1.0) < 1e-4 };
+  } finally {
+    uBuf.destroy(); xBuf.destroy(); yBuf.destroy(); readBuf.destroy();
   }
-
-  const medianMs = times[2];
-  const gflops = (2 * N * N * N) / (medianMs * 1e6);
-  return { medianMs, gflops, passed: maxErr < 1e-3 };
 }
 
 document.getElementById("run-webgpu-btn").addEventListener("click", async () => {
   const status = document.getElementById("webgpu-status");
   const tbody = document.getElementById("webgpu-tbody");
   const N = parseInt(document.getElementById("webgpu-size").value, 10);
-  status.textContent = "Running…";
+  status.textContent = "Initializing GPU…";
+
   const adapter = await navigator.gpu.requestAdapter();
-  const device = await adapter.requestDevice();
+  const hasTs = adapter.features.has("timestamp-query");
+  const device = await adapter.requestDevice({ requiredFeatures: hasTs ? ["timestamp-query"] : [] });
 
   const suite = [
-    { name: "WGSL Naive", url: "./shaders/matmul_naive.wgsl", div: 16 },
-    { name: "WGSL Workgroup Tiled (16×16)", url: "./shaders/matmul_tiled.wgsl", div: 16 },
-    { name: "WGSL 4×4 Register Blocked", url: "./shaders/matmul_reg_block.wgsl", div: 64 },
+    { name: "WGSL MatMul Naive", url: "./shaders/matmul_naive.wgsl", div: 16 },
+    { name: "WGSL MatMul Tiled (16×16)", url: "./shaders/matmul_tiled.wgsl", div: 16 },
+    { name: "WGSL MatMul 4×4 Reg-Blocked", url: "./shaders/matmul_reg_block.wgsl", div: 64 },
   ];
 
   const results = [];
   for (const s of suite) {
     status.textContent = `Running ${s.name}…`;
-    const res = await runWgslMatmul(device, s.url, N, s.div);
+    const res = await runWgslMatmul(device, hasTs, s.url, N, s.div);
     results.push({ ...s, ...res });
   }
-  const baseGf = results[0].gflops;
+  status.textContent = "Running WGSL Online Softmax…";
+  const smRes = await runWgslSoftmax(device, hasTs, N);
+  results.push({ name: "WGSL Online Softmax", ...smRes });
+
+  const baseGf = results[0].raw;
   tbody.innerHTML = results.map(r => `<tr>
     <td>${r.name}</td>
     <td>${r.medianMs.toFixed(2)}</td>
-    <td>${r.gflops.toFixed(1)}</td>
-    <td>${(r.gflops / baseGf).toFixed(1)}×</td>
+    <td>${r.metric}</td>
+    <td>${r.raw ? (r.raw / baseGf).toFixed(1) + "×" : "—"}</td>
     <td><span class="pill pass">${r.passed ? "PASS" : "FAIL"}</span></td>
   </tr>`).join("");
-  status.textContent = "Done";
+  status.textContent = `Done (${hasTs ? "GPU Timestamps" : "Wall-Clock"})`;
 });
 
 document.getElementById("family-filter").addEventListener("change", () => {
@@ -231,8 +310,7 @@ document.getElementById("family-filter").addEventListener("change", () => {
 document.getElementById("json-upload").addEventListener("change", async (e) => {
   const file = e.target.files[0];
   if (!file) return;
-  const parsed = JSON.parse(await file.text());
-  renderAll(parsed);
+  renderAll(JSON.parse(await file.text()));
 });
 
 (async () => {
