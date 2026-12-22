@@ -1,0 +1,10 @@
+build/
+bin/
+*.o
+*.ptx
+*.cubin
+*.ncu-rep
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store

@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GPU-Kernel-Lab — Roofline Telemetry & WebGPU Compute Lab</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header>
+    <h1>GPU-Kernel-Lab</h1>
+    <div>
+      <span class="badge" id="device-badge">Loading telemetry…</span>
+      <span class="badge" id="webgpu-badge">Checking WebGPU…</span>
+    </div>
+  </header>
+
+  <main>
+    <div class="grid-2">
+      <section class="card">
+        <h2>
+          <span>Empirical Roofline Model</span>
+          <select id="family-filter">
+            <option value="all">All Kernel Families</option>
+            <option value="sgemm">SGEMM (k1–k7)</option>
+            <option value="hgemm">HGEMM Tensor Core (k9)</option>
+            <option value="reduction">Reduction (v0–v4)</option>
+            <option value="softmax">Online Softmax</option>
+            <option value="flash_attention">FlashAttention</option>
+          </select>
+        </h2>
+        <svg id="roofline-svg" viewBox="0 0 640 320"></svg>
+        <p class="muted" id="roofline-caption">Log-log operational intensity (FLOPs/Byte) vs. throughput (GFLOP/s).</p>
+      </section>
+
+      <section class="card">
+        <h2><span>Live Browser WebGPU Compute Lab</span></h2>
+        <div class="controls">
+          <select id="webgpu-size">
+            <option value="256">256 × 256</option>
+            <option value="512" selected>512 × 512</option>
+            <option value="1024">1024 × 1024</option>
+          </select>
+          <button class="primary" id="run-webgpu-btn">Run WGSL Suite</button>
+          <span class="muted" id="webgpu-status">Idle</span>
+        </div>
+        <table>
+          <thead>
+            <tr><th>WGSL Kernel</th><th>Median (ms)</th><th>GFLOP/s</th><th>Speedup</th><th>Verify</th></tr>
+          </thead>
+          <tbody id="webgpu-tbody">
+            <tr><td colspan="5" class="muted">Click "Run WGSL Suite" to benchmark on your local GPU.</td></tr>
+          </tbody>
+        </table>
+      </section>
+    </div>
+
+    <section class="card">
+      <h2>
+        <span>CUDA Kernel Progression, ptxas Resources & Nsight Compute Bottlenecks</span>
+        <input type="file" id="json-upload" accept=".json" title="Load custom telemetry JSON" />
+      </h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Family</th>
+            <th>Version</th>
+            <th>Shape</th>
+            <th>Median (ms)</th>
+            <th>GFLOP/s</th>
+            <th>DRAM GB/s</th>
+            <th>% Ref</th>
+            <th>Regs / Smem</th>
+            <th>Occ %</th>
+            <th>Top Stall</th>
+            <th>Bottleneck</th>
+          </tr>
+        </thead>
+        <tbody id="cuda-tbody"></tbody>
+      </table>
+    </section>
+  </main>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>
