@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
   pages: write
   id-token: write
 
@@ -19,22 +19,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Unpack repository bundle if present
-        run: |
-          for z in repo-bundle*.zip; do
-            if [ -f "$z" ]; then
-              unzip -o "$z" -d .
-              rm -f "$z"
-            fi
-          done
-          if [ -n "$(git status --porcelain)" ]; then
-            git config user.name "github-actions[bot]"
-            git config user.email "github-actions[bot]@users.noreply.github.com"
-            git add -A
-            git reset -- .github/workflows/ 2>/dev/null || true
-            git commit -m "Populate GPU-Kernel-Lab source files" || true
-            git push
-          fi
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -60,8 +44,6 @@ jobs:
           cp -r web/* _site/
           cp -r results _site/results
       - uses: actions/configure-pages@v5
-        with:
-          enablement: true
       - uses: actions/upload-pages-artifact@v3
         with:
           path: "_site"
