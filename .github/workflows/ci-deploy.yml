@@ -1,1 +1,72 @@
+name: CI & Deploy WebGPU Dashboard
 
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  unpack-and-validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack repository bundle if present
+        run: |
+          if [ -f repo-bundle.zip ]; then
+            unzip -o repo-bundle.zip -d .
+            rm -f repo-bundle.zip
+          elif [ -f gpu-kernel-lab.zip ]; then
+            unzip -o gpu-kernel-lab.zip -d /tmp/unpack
+            cp -r /tmp/unpack/gpu-kernel-lab/* .
+            cp /tmp/unpack/gpu-kernel-lab/.gitignore . 2>/dev/null || true
+            rm -rf /tmp/unpack gpu-kernel-lab.zip
+          fi
+          if [ -n "$(git status --porcelain)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add -A
+            git reset -- .github/workflows/ 2>/dev/null || true
+            git commit -m "Populate GPU-Kernel-Lab source files" || true
+            git push
+          fi
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Validate Python tooling & telemetry
+        run: |
+          python3 harness/autotune.py --arch sm_75 --out /tmp/candidates.json
+          python3 profiler/roofline.py results/sm_75/t4_baseline.json
+          python3 runners/generate_notebooks.py
+
+  deploy:
+    needs: unpack-and-validate
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Assemble GitHub Pages bundle
+        run: |
+          mkdir -p _site
+          cp -r web/* _site/
+          cp -r results _site/results
+      - uses: actions/configure-pages@v5
+        with:
+          enablement: true
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: "_site"
+      - id: deployment
+        uses: actions/deploy-pages@v4
