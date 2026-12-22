@@ -21,15 +21,12 @@ jobs:
       - uses: actions/checkout@v4
       - name: Unpack repository bundle if present
         run: |
-          if [ -f repo-bundle.zip ]; then
-            unzip -o repo-bundle.zip -d .
-            rm -f repo-bundle.zip
-          elif [ -f gpu-kernel-lab.zip ]; then
-            unzip -o gpu-kernel-lab.zip -d /tmp/unpack
-            cp -r /tmp/unpack/gpu-kernel-lab/* .
-            cp /tmp/unpack/gpu-kernel-lab/.gitignore . 2>/dev/null || true
-            rm -rf /tmp/unpack gpu-kernel-lab.zip
-          fi
+          for z in repo-bundle*.zip; do
+            if [ -f "$z" ]; then
+              unzip -o "$z" -d .
+              rm -f "$z"
+            fi
+          done
           if [ -n "$(git status --porcelain)" ]; then
             git config user.name "github-actions[bot]"
             git config user.email "github-actions[bot]@users.noreply.github.com"
