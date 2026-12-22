@@ -4,9 +4,8 @@
 
 namespace kernels::attention {
 
-// f1 / f2: Multi-warp Tiled SRAM FlashAttention
+// f1 / f2: Multi-warp Tiled SRAM FlashAttention (deadlock-free warp butterfly reduction)
 // Launch with 128 threads (4 warps): BR=32 query rows, 4 cooperating threads per query row across D.
-// Cuts per-thread o_acc registers by 4x (D/4 = 16 regs) and eliminates 32-way bank conflicts via +4 padding.
 template <int BR = 32, int BC = 32, int D = 64, bool CAUSAL = false>
 __global__ void __launch_bounds__(128, 2)
 flash_attention_tiled(const float* __restrict__ Q,
@@ -27,6 +26,7 @@ flash_attention_tiled(const float* __restrict__ Q,
     const int sub_lane = tid & 3;         // 0..3  (4-thread group along D)
     const int d_base = sub_lane * D_SUB;
     const int q_row = q_block * BR + row_local;
+    const bool valid_q = (q_row < N);
 
     for (int idx = tid; idx < BR * D; idx += 128) {
         int r = idx / D, d = idx % D;
@@ -52,28 +52,28 @@ flash_attention_tiled(const float* __restrict__ Q,
         }
         __syncthreads();
 
-        if (q_row < N) {
-            float scores[BC];
-            float m_ij = -INFINITY;
-            for (int j = 0; j < BC; ++j) {
-                int k_idx = kv_block * BC + j;
-                if (k_idx >= N || (CAUSAL && k_idx > q_row)) {
-                    scores[j] = -INFINITY;
-                } else {
-                    float partial = 0.0f;
-                    #pragma unroll
-                    for (int d = 0; d < D_SUB; ++d) {
-                        partial = fmaf(sQ[row_local][d_base + d], sK[j][d_base + d], partial);
-                    }
-                    // 4-thread butterfly reduction within warp (group width = 4)
-                    partial += __shfl_xor_sync(0xffffffff, partial, 1, 4);
-                    partial += __shfl_xor_sync(0xffffffff, partial, 2, 4);
-                    float s = partial * scale;
-                    scores[j] = s;
-                    m_ij = fmaxf(m_ij, s);
+        float scores[BC];
+        float m_ij = -INFINITY;
+
+        // Every lane in every warp executes __shfl_xor_sync unconditionally (zero divergence deadlock)
+        for (int j = 0; j < BC; ++j) {
+            int k_idx = kv_block * BC + j;
+            bool masked = (!valid_q) || (k_idx >= N) || (CAUSAL && k_idx > q_row);
+            float partial = 0.0f;
+            if (!masked) {
+                #pragma unroll
+                for (int d = 0; d < D_SUB; ++d) {
+                    partial = fmaf(sQ[row_local][d_base + d], sK[j][d_base + d], partial);
                 }
             }
+            partial += __shfl_xor_sync(0xffffffff, partial, 1, 4);
+            partial += __shfl_xor_sync(0xffffffff, partial, 2, 4);
+            float s = masked ? -INFINITY : (partial * scale);
+            scores[j] = s;
+            m_ij = fmaxf(m_ij, s);
+        }
 
+        if (valid_q) {
             float m_new = fmaxf(m_i, m_ij);
             float alpha = (m_i == -INFINITY || m_new == -INFINITY) ? 0.0f : expf(m_i - m_new);
             float l_ij = 0.0f;
@@ -95,7 +95,7 @@ flash_attention_tiled(const float* __restrict__ Q,
         __syncthreads();
     }
 
-    if (q_row < N) {
+    if (valid_q) {
         float inv_l = 1.0f / fmaxf(l_i, 1e-12f);
         #pragma unroll
         for (int d = 0; d < D_SUB; ++d) {

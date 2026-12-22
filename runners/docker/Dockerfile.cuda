@@ -7,7 +7,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /workspace
 COPY . /workspace
 
-RUN cmake -B build -G Ninja -DCMAKE_CUDA_ARCHITECTURES="75;80;86;89" && \
+RUN cmake -B build -G Ninja -DCMAKE_CUDA_ARCHITECTURES="75;80;86;89;90" && \
     cmake --build build 2>&1 | tee build/ptxas.log && \
     python3 profiler/parse_ptxas.py build/ptxas.log --out results/ptxas_summary.json
 

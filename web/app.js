@@ -145,7 +145,7 @@ async function timedDispatch(device, hasTs, pipeline, bg, gx, gy = 1) {
 
     if (hasTs) {
       await readTsBuf.mapAsync(GPUMapMode.READ);
-      const ts = new BigInt64Array(readTsBuf.getMappedRange().slice(0));
+      const ts = new BigUint64Array(readTsBuf.getMappedRange().slice(0));
       readTsBuf.unmap();
       const gpuMs = Number(ts[1] - ts[0]) / 1e6;
       if (gpuMs > 0) return gpuMs;
@@ -273,8 +273,14 @@ document.getElementById("run-webgpu-btn").addEventListener("click", async () => 
   status.textContent = "Initializing GPU…";
 
   const adapter = await navigator.gpu.requestAdapter();
-  const hasTs = adapter.features.has("timestamp-query");
-  const device = await adapter.requestDevice({ requiredFeatures: hasTs ? ["timestamp-query"] : [] });
+  let hasTs = adapter.features.has("timestamp-query");
+  let device;
+  try {
+    device = await adapter.requestDevice({ requiredFeatures: hasTs ? ["timestamp-query"] : [] });
+  } catch (_) {
+    hasTs = false;
+    device = await adapter.requestDevice();
+  }
 
   const suite = [
     { name: "WGSL MatMul Naive", url: "./shaders/matmul_naive.wgsl", div: 16 },
@@ -282,25 +288,29 @@ document.getElementById("run-webgpu-btn").addEventListener("click", async () => 
     { name: "WGSL MatMul 4×4 Reg-Blocked", url: "./shaders/matmul_reg_block.wgsl", div: 64 },
   ];
 
-  const results = [];
-  for (const s of suite) {
-    status.textContent = `Running ${s.name}…`;
-    const res = await runWgslMatmul(device, hasTs, s.url, N, s.div);
-    results.push({ ...s, ...res });
-  }
-  status.textContent = "Running WGSL Online Softmax…";
-  const smRes = await runWgslSoftmax(device, hasTs, N);
-  results.push({ name: "WGSL Online Softmax", ...smRes });
+  try {
+    const results = [];
+    for (const s of suite) {
+      status.textContent = `Running ${s.name}…`;
+      const res = await runWgslMatmul(device, hasTs, s.url, N, s.div);
+      results.push({ ...s, ...res });
+    }
+    status.textContent = "Running WGSL Online Softmax…";
+    const smRes = await runWgslSoftmax(device, hasTs, N);
+    results.push({ name: "WGSL Online Softmax", ...smRes });
 
-  const baseGf = results[0].raw;
-  tbody.innerHTML = results.map(r => `<tr>
-    <td>${r.name}</td>
-    <td>${r.medianMs.toFixed(2)}</td>
-    <td>${r.metric}</td>
-    <td>${r.raw ? (r.raw / baseGf).toFixed(1) + "×" : "—"}</td>
-    <td><span class="pill pass">${r.passed ? "PASS" : "FAIL"}</span></td>
-  </tr>`).join("");
-  status.textContent = `Done (${hasTs ? "GPU Timestamps" : "Wall-Clock"})`;
+    const baseGf = results[0].raw;
+    tbody.innerHTML = results.map(r => `<tr>
+      <td>${r.name}</td>
+      <td>${r.medianMs.toFixed(2)}</td>
+      <td>${r.metric}</td>
+      <td>${r.raw ? (r.raw / baseGf).toFixed(1) + "×" : "—"}</td>
+      <td><span class="pill pass">${r.passed ? "PASS" : "FAIL"}</span></td>
+    </tr>`).join("");
+    status.textContent = `Done (${hasTs ? "GPU Timestamps" : "Wall-Clock"})`;
+  } finally {
+    device.destroy();
+  }
 });
 
 document.getElementById("family-filter").addEventListener("change", () => {
