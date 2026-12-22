@@ -57,13 +57,49 @@ function renderRoofline(manifest, family) {
   out += `<polyline fill="none" stroke="#38bdf8" stroke-width="2" points="${sx(minX)},${sy(minX*peakDram)} ${sx(ridge32)},${sy(peakFp32)} ${sx(maxX)},${sy(peakFp32)}" />`;
   out += `<polyline fill="none" stroke="#34d399" stroke-dasharray="5,4" stroke-width="1.8" points="${sx(ridge32)},${sy(peakFp32)} ${sx(ridge16)},${sy(peakFp16)} ${sx(maxX)},${sy(peakFp16)}" />`;
 
-  for (const r of rows) {
-    const cx = sx(r.performance.arithmetic_intensity);
-    const cy = sy(r.performance.gflops);
-    const color = r.dtype === "fp16" ? "#34d399" : r.family === "sgemm" ? "#38bdf8" : "#fbbf24";
-    const opacity = r.provenance === "target" ? "0.65" : "1.0";
-    out += `<circle cx="${cx}" cy="${cy}" r="5.5" fill="${color}" fill-opacity="${opacity}" stroke="#0b0f17" stroke-width="1.5"><title>${r.family}/${r.version} (${r.provenance || "measured"}): ${r.performance.gflops} GFLOP/s @ AI=${r.performance.arithmetic_intensity}</title></circle>`;
-    out += `<text x="${cx + 7}" y="${cy + 3}" fill="#cbd5e1" font-size="9.5">${r.version.split("_")[0]}</text>`;
+  // Compute points and resolve label collisions with leader lines
+  const pts = rows.map(r => ({
+    r,
+    cx: sx(r.performance.arithmetic_intensity),
+    cy: sy(r.performance.gflops),
+    label: r.version.split("_")[0],
+    color: r.dtype === "fp16" ? "#34d399" : r.family === "sgemm" ? "#38bdf8" : "#fbbf24",
+    opacity: r.provenance === "target" ? "0.7" : "1.0",
+  })).sort((a, b) => a.cy - b.cy || a.cx - b.cx);
+
+  const placed = [];
+  const offsets = [
+    [10, 3, "start"],
+    [10, -10, "start"],
+    [10, 14, "start"],
+    [-10, 3, "end"],
+    [-10, -10, "end"],
+    [-10, 14, "end"],
+    [22, -16, "start"],
+    [22, 18, "start"],
+    [-22, -16, "end"],
+    [-22, 18, "end"],
+  ];
+
+  for (const pt of pts) {
+    let best = { x: pt.cx + 10, y: pt.cy + 3, anchor: "start" };
+    for (const [dx, dy, anchor] of offsets) {
+      const lx = pt.cx + dx;
+      const ly = pt.cy + dy;
+      if (lx < pad.l + 4 || lx > pad.l + W - 18 || ly < pad.t + 10 || ly > pad.t + H - 4) continue;
+      const collides = placed.some(b => Math.abs(lx - b.x) < 28 && Math.abs(ly - b.y) < 12);
+      if (!collides) {
+        best = { x: lx, y: ly, anchor };
+        break;
+      }
+    }
+    placed.push(best);
+    const dist = Math.hypot(best.x - pt.cx, best.y - pt.cy);
+    if (dist > 13) {
+      out += `<line x1="${pt.cx}" y1="${pt.cy}" x2="${best.x}" y2="${best.y - 3}" stroke="#475569" stroke-width="1" />`;
+    }
+    out += `<circle cx="${pt.cx}" cy="${pt.cy}" r="5" fill="${pt.color}" fill-opacity="${pt.opacity}" stroke="#0b0f17" stroke-width="1.5"><title>${pt.r.family}/${pt.r.version} (${pt.r.provenance || "measured"}): ${pt.r.performance.gflops} GFLOP/s @ AI=${pt.r.performance.arithmetic_intensity}</title></circle>`;
+    out += `<text x="${best.x}" y="${best.y}" fill="#e2e8f0" font-size="10" text-anchor="${best.anchor}">${pt.label}</text>`;
   }
   svg.innerHTML = out;
 }
